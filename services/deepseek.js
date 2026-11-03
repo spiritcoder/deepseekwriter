@@ -4,6 +4,20 @@ dotenv.config();
 const DEEPSEEK_BASE_URL = process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com';
 const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-flash';
 
+async function fetchWithRetry(url, options, maxRetries = 3) {
+  let attempt = 0;
+  while (attempt < maxRetries) {
+    attempt++;
+    const res = await fetch(url, options);
+    if ((res.status === 503 || res.status === 429) && attempt < maxRetries) {
+      console.warn(`[DeepSeek] API busy (${res.status}), retrying in ${attempt * 1.5}s (attempt ${attempt}/${maxRetries})...`);
+      await new Promise(r => setTimeout(r, attempt * 1500));
+      continue;
+    }
+    return res;
+  }
+}
+
 /**
  * Perform live web search using DeepSeek's Web Search Tool API
  * Endpoint: POST /v1/tools/search
@@ -209,6 +223,7 @@ export async function enhanceImagePrompt({
   topic = '',
   region = '',
   style = 'auto', // 'artifact' | 'portrait' | 'landscape' | 'artisan' | 'auto'
+  articleBody = '',
   apiKey = null
 }) {
   const cleanKey = (apiKey || process.env.DEEPSEEK_API_KEY || '').trim();
@@ -236,22 +251,22 @@ A vast, atmospheric environmental scene: ancient red mud compound (obi) courtyar
 A master craftsman (woodcarver, blacksmith, or weaver) focused intently on work. Show hands in motion holding traditional iron adze (otu) or chisel, wood curls and shavings on ground, sawdust on forearms, dynamic side-angle lighting, candid documentary focus.`;
   } else {
     styleDirective = `TARGET VISUAL STYLE: CINEMATIC DOCUMENTARY (HYPER-DETAILED & AUTHENTIC).
-If depicting an object or shrine, focus heavily on tangible textures and museum macro detail (prefer zero human faces if topic is an artifact). If depicting a person, anchor specific age, authentic weathered skin, candid action, and traditional Igbo regalia. Avoid generic AI faces completely.`;
+If depicting an object or shrine, focus heavily on tangible textures and museum macro detail (strictly zero human faces if topic is an artifact). If depicting a person, anchor specific age, authentic weathered skin, candid action, and traditional Igbo regalia. Avoid generic AI faces completely.`;
   }
 
   const systemPrompt = `You are an award-winning documentary photographer and cinematic prompt director for National Geographic and premier African art publications.
-Your job is to rewrite raw image ideas into hyper-descriptive, photographic prompts for the FLUX.1 image generator.
+Your job is to rewrite raw image ideas into a single hyper-descriptive, photographic scene for the FLUX.1 image generator that visually embodies the article.
 
 CRITICAL RULES FOR FLUX PROMPTS:
-1. BAN GENERIC AI FACES: When humans are present, specify exact age (e.g. 71-year-old), weathered skin textures, realistic melanin tones, and off-axis candid gaze. Never describe a generic smiling person staring at the lens.
+1. BAN GENERIC AI FACES & BAN ABSTRACT TITLES: Describe a real physical scene. If an artifact or sacred object, prefer zero people/zero faces with macro tactile textures (seasoned dark Iroko wood, nzu chalk, aged patina). If a person is present, specify weathered aged features, candid action, and authentic regalia with off-axis gaze.
 2. MATERIAL AUTHENTICITY: Name authentic Igbo materials (seasoned Iroko wood, Akwete weave, coral beads, eagle feathers, white kaolin chalk nzu, red camwood uhie, carved ivory tusks).
 3. CINEMATOGRAPHY: Specify camera gear (e.g., 35mm Leica M6 with 50mm f/1.4 lens, or Hasselblad 500C 80mm f/2.8), rich directional lighting (morning golden hour, chiaroscuro doorway sidelight), shallow depth of field, and natural film grain.
-4. PROMPT LENGTH: Exactly 60 to 90 words.
-5. NO TEXT: Must strictly end with "strictly NO text, NO letters, NO watermarks, 35mm photography, natural skin pores, 4k resolution".
+4. PROMPT LENGTH: Exactly 65 to 85 words.
+5. NO TEXT: Must strictly end with "strictly NO text, NO letters, NO watermarks, NO CGI, photorealistic 35mm film photograph".
 
 Return ONLY valid JSON with keys:
 {
-  "enhancedPrompt": "<The full, rich 60-90 word descriptive prompt for Flux>",
+  "enhancedPrompt": "<The full, rich 65-85 word descriptive photographic prompt for Flux>",
   "category": "artifact | portrait | landscape | artisan",
   "cameraSpecs": "<Camera and lens used>"
 }
@@ -260,10 +275,11 @@ Do NOT include markdown backticks around JSON.`;
   const userPrompt = `ORIGINAL SUBJECT / PROMPT: "${cleanSubject}"
 ARTICLE TOPIC CONTEXT: "${topic || cleanSubject}"
 REGION: "${region || 'Igboland, Nigeria'}"
+${articleBody ? `EXCERPT FROM ARTICLE FOR CONCRETE VISUAL DETAILS:\n"""${articleBody.substring(0, 1200)}"""\n` : ''}
 ${styleDirective}`;
 
   const endpoint = `${DEEPSEEK_BASE_URL}/chat/completions`;
-  const response = await fetch(endpoint, {
+  const response = await fetchWithRetry(endpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -472,23 +488,8 @@ ${referencesDirective}<<<END_ARTICLE_BODY>>>
 [
   {
     "type": "cover",
-    "caption": "Hero Cultural Scene",
-    "prompt": "Cinematic wide-angle 35mm documentary photograph of [a wide, atmospheric environmental ritual or sacred gathering setting in ${region || 'Igboland'} related to ${cleanTopic}], golden hour volumetric warm lighting casting long shadows across red clay ground, tactile dust motes, authentic woven textures, Hasselblad 500C, 80mm lens, f/2.8, Kodachrome film grain, strictly NO text, NO watermarks, NO CGI, 4k resolution"
-  },
-  {
-    "type": "artifact",
-    "caption": "Sacred Museum Macro (Zero Human Faces)",
-    "prompt": "Museum-grade tactile macro photograph of [the authentic antique carved wooden artifact or sacred ritual emblem of ${cleanTopic}], carved from ancient seasoned Iroko hardwood. Extreme close-up showing deep hand-chiselled cuts, aged dark patina, dried white kaolin (nzu) powder and red camwood (uhie) in crevices, cowrie shells, resting on a weathered earthen altar in an obi. Sidelit by a warm shaft of morning window light, 85mm f/2.0 lens, shallow depth of field, strictly NO human beings, NO faces, NO text, 4k photorealism"
-  },
-  {
-    "type": "portrait",
-    "caption": "Authentic Living Portrait (High Diversity)",
-    "prompt": "Candid documentary environmental portrait of [a specific 68-year-old or 74-year-old Igbo titled elder or priestess, describing unique weathered facial features, deep smile lines, natural dark melanin skin with authentic pores and subtle sheen, off-axis contemplative gaze looking away from camera], wearing authentic red chieftain cap with single white eagle feather (ugo) and cylindrical coral beads (ejigija), seated inside a sun-dappled compound in ${region || 'Ala Igbo'}. Leica M6, 50mm f/1.4, natural daylight, strictly NO generic AI faces, NO text"
-  },
-  {
-    "type": "landscape",
-    "caption": "Sacred Compound & Grove (Zero Human Faces)",
-    "prompt": "Atmospheric cinematic landscape of [an ancient Igbo red mud compound (obi) courtyard, carved Iroko entrance posts, or sacred grove (Ohia Alusi) with massive moss-covered tree roots], soft morning mist drifting through tropical vegetation, wet terracotta pathways, deep green foliage, 28mm wide lens, soft overcast lighting, strictly NO human faces, NO text, 4k"
+    "caption": "[A sharp, 3-6 word cultural scene title]",
+    "prompt": "[A single, continuous 65-85 word photographic scene for FLUX.1. DO NOT use generic bracket templates or repeat the article title verbatim. Ground the visual directly in the specific narrative: If the article is about a sacred carving, ritual artifact, or craft (e.g. Ikenga, Ofo, Alusi, bronze, textile), compose an authentic tactile macro still-life of the object in an obi or altar setting with weathered Iroko wood grain, nzu chalk or uhie powder in chisel grooves, and natural window lighting—strictly NO human beings, NO faces. If about an institution, town, war, or space, compose an atmospheric environmental scene. If a person is essential, describe an authentic aged person engaged in candid action with off-axis gaze. End strictly with: strictly NO text, NO letters, NO watermarks, NO CGI, photorealistic 35mm film photograph]"
   }
 ]
 <<<END_IMAGE_PROMPTS>>>`;
@@ -502,7 +503,7 @@ ${referencesDirective}<<<END_ARTICLE_BODY>>>
 
   console.log(`[DeepSeekWriter] Requesting draft (${targetWords} words, ${minThematicSections} sections, model: ${selectedModel}, max_tokens: ${tokenBudget})...`);
 
-  const response = await fetch(endpoint, {
+  const response = await fetchWithRetry(endpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -718,7 +719,12 @@ export function extractDraftSections(rawOutput) {
     if (m && m[1]) {
       try {
         const cleanedJson = m[1].trim().replace(/^```json\s*/i, '').replace(/```\s*$/i, '');
-        imagePrompts = JSON.parse(cleanedJson);
+        const parsed = JSON.parse(cleanedJson);
+        if (Array.isArray(parsed)) {
+          imagePrompts = parsed;
+        } else if (parsed && typeof parsed === 'object' && parsed.prompt) {
+          imagePrompts = [parsed];
+        }
       } catch (err) {
         console.warn('Failed to parse image prompts JSON:', err.message);
       }

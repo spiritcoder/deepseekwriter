@@ -576,9 +576,9 @@ router.post('/generate-image', async (req, res) => {
 
 router.post('/enhance-prompt', async (req, res) => {
   try {
-    const { prompt, topic, region, style = 'auto' } = req.body;
+    const { prompt, topic, region, style = 'auto', articleBody = '' } = req.body;
     console.log(`[Flux] Enhancing prompt with style "${style}" for topic: "${topic || prompt}"...`);
-    const result = await enhanceImagePrompt({ prompt, topic, region, style });
+    const result = await enhanceImagePrompt({ prompt, topic, region, style, articleBody });
     res.json({ success: true, ...result });
   } catch (err) {
     console.error('Prompt enhancement error:', err);

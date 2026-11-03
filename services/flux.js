@@ -42,12 +42,16 @@ export function polishFluxPrompt(prompt, style = 'photorealistic') {
   let clean = (prompt || '').trim();
   if (!clean) return '';
 
-  // Remove trailing periods and quotes
-  clean = clean.replace(/^["]|["]$/g, '').trim();
+  // Remove trailing periods, surrounding quotes, and leading/trailing brackets
+  clean = clean.replace(/^["]+|["]+$/g, '').trim();
+  clean = clean.replace(/^\[|\]$/g, '').trim();
+
+  // Deduplicate repeated photography cues if present
+  clean = clean.replace(/(?:,\s*photorealistic\s+35mm\s+film\s+photograph)+/gi, ', photorealistic 35mm film photograph');
 
   // Add realistic quality anchors and anti-CGI cues if missing
   if (!clean.toLowerCase().includes('no text')) {
-    clean += ', strictly NO text, NO watermarks, NO CGI, natural skin textures and pores, authentic African cultural details, 35mm photography';
+    clean += ', strictly NO text, NO watermarks, NO CGI, photorealistic 35mm film photograph';
   }
 
   return clean;
