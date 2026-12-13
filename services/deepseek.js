@@ -18,6 +18,51 @@ async function fetchWithRetry(url, options, maxRetries = 3) {
   }
 }
 
+const CJK_REGEX = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
+const BLOCKED_SEARCH_DOMAINS = [
+  'baidu.com', 'zhihu.com', 'bilibili.com', 'csdn.net', 'sina.com.cn',
+  'sohu.com', '163.com', 'weibo.com', 'qq.com', 'jianshu.com',
+  'douban.com', 'xiaohongshu.com', 'toutiao.com', '360doc.com', 'sogou.com'
+];
+const SEARCH_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'what', 'who', 'how',
+  'why', 'when', 'where', 'are', 'was', 'were', 'into', 'about', 'history',
+  'culture', 'nigeria', 'simple', 'terms', 'guide', 'meaning', 'explained'
+]);
+
+function hasCjkText(text) {
+  return CJK_REGEX.test(text || '');
+}
+
+function isBlockedSearchUrl(url) {
+  if (!url) return true;
+  try {
+    const hostname = new URL(url).hostname.toLowerCase();
+    if (hostname.endsWith('.cn')) return true;
+    return BLOCKED_SEARCH_DOMAINS.some(d => hostname === d || hostname.endsWith('.' + d));
+  } catch {
+    return false;
+  }
+}
+
+function extractSearchKeywords(query) {
+  return (query || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/\s+/)
+    .filter(w => w.length >= 3 && !SEARCH_STOPWORDS.has(w));
+}
+
+function scoreSearchRelevance(item, keywords) {
+  if (!keywords.length) return 1;
+  const haystack = `${item.title} ${item.snippet} ${item.summary} ${item.url}`.toLowerCase();
+  let matches = 0;
+  for (const kw of keywords) {
+    if (haystack.includes(kw)) matches++;
+  }
+  return matches;
+}
+
 /**
  * Perform live web search using DeepSeek's Web Search Tool API
  * Endpoint: POST /v1/tools/search
@@ -37,10 +82,14 @@ export async function searchWeb(query, count = 5, apiKey = null) {
     cleanQuery = cleanQuery.substring(0, 120);
   }
 
+  const desiredCount = Math.min(Math.max(1, count), 20);
+  // Over-fetch so we still have enough clean English/relevant results after filtering
+  const fetchCount = Math.min(20, Math.max(desiredCount * 3, 12));
+
   const endpoint = `${DEEPSEEK_BASE_URL}/v1/tools/search`;
   const payload = {
     query: cleanQuery,
-    count: Math.min(Math.max(1, count), 20),
+    count: fetchCount,
     need_content: true
   };
 
@@ -60,14 +109,31 @@ export async function searchWeb(query, count = 5, apiKey = null) {
 
   const data = await response.json();
   const rawResults = data.results || [];
+  const keywords = extractSearchKeywords(cleanQuery);
 
-  return rawResults.map(item => ({
-    title: item.title || 'Untitled Source',
-    url: item.url || '',
-    snippet: item.snippet || item.summary || '',
-    summary: item.summary || '',
-    rerank_score: item.rerank_score || 0
-  }));
+  const filtered = rawResults
+    .map(item => ({
+      title: item.title || 'Untitled Source',
+      url: item.url || '',
+      snippet: item.snippet || item.summary || '',
+      summary: item.summary || '',
+      rerank_score: item.rerank_score || 0
+    }))
+    .filter(item => {
+      if (isBlockedSearchUrl(item.url)) return false;
+      if (hasCjkText(item.title) || hasCjkText(item.snippet)) return false;
+      return true;
+    })
+    .map(item => ({
+      ...item,
+      _relevance: scoreSearchRelevance(item, keywords)
+    }))
+    .filter(item => keywords.length === 0 || item._relevance > 0)
+    .sort((a, b) => (b._relevance - a._relevance) || (b.rerank_score - a.rerank_score))
+    .slice(0, desiredCount)
+    .map(({ _relevance, ...rest }) => rest);
+
+  return filtered;
 }
 
 /**
@@ -103,14 +169,25 @@ export async function fetchWebPage(url, apiKey = null) {
  * Formulate automatic research query from topic and regional context
  */
 export function formulateSearchQuery(topic, region) {
-  const cleanTopic = (topic || '').trim();
+  const cleanTopic = (topic || '')
+    .replace(/^(what\s+is|what\s+are|who\s+is|who\s+are|how\s+does|how\s+do|why\s+is|inside\s+the|the\s+history\s+of|a\s+guide\s+to)\s+/i, '')
+    .replace(/\b(in\s+simple\s+terms|explained|meaning\s+and\s+significance)\b/gi, '')
+    .replace(/[?!:]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   const cleanRegion = (region || '').trim();
 
-  let query = cleanTopic;
-  if (cleanRegion && !cleanTopic.toLowerCase().includes(cleanRegion.toLowerCase())) {
-    query = `${cleanTopic} ${cleanRegion} Igbo`;
-  } else if (!cleanTopic.toLowerCase().includes('igbo')) {
-    query = `${cleanTopic} Igbo history culture`;
+  let query = cleanTopic || (topic || '').trim();
+  const lower = query.toLowerCase();
+
+  if (cleanRegion && !lower.includes(cleanRegion.toLowerCase())) {
+    query = `${query} ${cleanRegion}`;
+  }
+  if (!query.toLowerCase().includes('igbo')) {
+    query = `${query} Igbo`;
+  }
+  if (!query.toLowerCase().includes('nigeria')) {
+    query = `${query} Nigeria`;
   }
 
   // Ensure query is within 120 chars
@@ -375,7 +452,7 @@ export async function generateArticleDraft({
       if (r.summary && r.summary !== r.snippet) researchContext += `    Summary: ${r.summary}\n`;
       researchContext += '\n';
     });
-    researchContext += `INSTRUCTION ON RESEARCH CITATIONS:\n- Cross-reference these verified live web research findings into the article's narrative and historical citations.\n- Actively cite and verify authentic town lineages, deities, customs, or historical accounts.\n\n---\n`;
+    researchContext += `INSTRUCTION ON RESEARCH CITATIONS:\n- Only use findings from the sources above that directly relate to "${cleanTopic}".\n- IGNORE any source or snippet that is off-topic, unrelated, or about a different subject—never force an unrelated source into the article.\n- Do not extrapolate or invent facts, dates, lineages, or quotes beyond what is supported by the sources or established knowledge.\n\n---\n`;
   }
 
   // Executive summary block directive
@@ -403,24 +480,23 @@ Key Strategic Takeaways:
     referencesDirective = `## References & Works Cited
 
 ### Primary & Contemporary Sources
-* [List relevant verified links from the research results provided above with title and brief analytical context]
+* [List only genuinely relevant links from the research results provided above with title and brief context. Omit any unrelated search results.]
 
 ### External Historical & Academic References
-* **[Author / Scholar / Historical Record]** ([Year/Period if known]). *[Title of Work, Treaty, or Ethnographic Archive]*.
-  - *Contextual Relevance:* [How this external scholarly source documents or verifies the customs, oral histories, or proverbs analyzed in this piece. Actively cite recognized scholars like Adiele Afigbo, Chinua Achebe, Elizabeth Isichei, K. Onwuka Dike, or local community archives.]
+* **[Author / Scholar]** ([Year if certain]). *[Exact Title of Work]*.
+  - *Contextual Relevance:* [Only cite real, well-established scholarly works you are certain exist and that directly relate to ${cleanTopic}. NEVER invent book titles, publication years, quotes, or archival records.]
 `;
   }
 
   const targetWords = Math.max(600, parseInt(minWords) || 1500);
-  const minThematicSections = Math.max(4, Math.ceil(targetWords / 350));
-  const wordsPerSection = Math.round((targetWords * 0.88) / minThematicSections);
+  const minThematicSections = Math.min(6, Math.max(3, Math.round(targetWords / 350)));
+  const wordsPerSection = Math.round((targetWords * 0.85) / minThematicSections);
 
   // Build dynamic default sections guide when no outline is provided
   let defaultSectionsStructure = '';
   for (let i = 1; i <= minThematicSections; i++) {
-    defaultSectionsStructure += `## [Thematic Section ${i}: Distinct Engaging Title Exploring an Aspect of ${cleanTopic}]
-[In-depth multi-paragraph narrative analysis (~${wordsPerSection} words) investigating origins, rituals, philosophy, oral history, or lived practice.]
-[Integrate nuanced ethnographic distinctions, dialect variances, or archival evidence organically into the prose, or conclude with a varied contextual callout such as *Ritual Nuance:*, *Dialect Note:*, *Archival Record:*, or *Philosophical Paradox:* — DO NOT repeat the same label across sections.]
+    defaultSectionsStructure += `## [Thematic Section ${i}: Distinct, Focused Aspect of ${cleanTopic}]
+[Focused, tight prose (~${wordsPerSection} words) covering ONE distinct aspect of ${cleanTopic}. Make the point clearly and move on—do not repeat earlier sections or drag in unrelated concepts.]
 
 `;
   }
@@ -429,52 +505,43 @@ Key Strategic Takeaways:
 
 TOPIC: ${cleanTopic}
 ${region ? `TARGET REGION / DIALECT: ${region}\n` : ''}${customAngle ? `EDITORIAL DIRECTIVE & ANGLE: ${customAngle}\n` : ''}---
-${researchContext}${outlineDirective}MANDATORY ARTICLE LENGTH & DEPTH DIRECTIVE:
-- TARGET PROSE LENGTH: The core narrative body of this article (excluding executive summary, key terms, and references) MUST CONTAIN AT LEAST ${targetWords} WORDS of rich, published-grade prose.
-- MANDATORY SECTION DENSITY:
-  1. To achieve ${targetWords} words naturally without repetitive fluff, you MUST develop AT LEAST ${minThematicSections} major thematic sections (H2 headings), with approximately ${wordsPerSection} words per section across 3 to 5 multi-paragraph deep explorations.
-  2. Ground your points in specific regional clans, dialects, or historical traditions (e.g. Nsukka, Owerri, Anioma, Arochukwu, Ngwa, Igbo-Ukwu, Onitsha).
-  3. Thoroughly explore philosophical principles (such as cosmic dualism, Chi, Ala, moral reciprocity, ancestral balance).
-  4. Break down 2-3 authentic Igbo proverbs (*Ilu*) with literal and metaphorical interpretations.
-  5. DO NOT summarize prematurely or rush to the conclusion. Develop each section to its full cultural and scholarly potential.
+${researchContext}${outlineDirective}STRICT SCOPE, CONCISENESS & ANTI-BLAB RULES (HIGHEST PRIORITY):
+1. STAY STRICTLY ON TOPIC: Every heading, paragraph, and example MUST directly serve "${cleanTopic}"${region ? ` (within ${region})` : ''}. Do NOT drag in unrelated Igbo concepts, deities, rituals, clans, or historical eras just to sound comprehensive or fill space.
+2. ONE CONCEPT PER SECTION — DO NOT DWELL OR BLAB: Give each sub-topic its own dedicated H2 section, explain it clearly and concisely, and move on. NEVER stretch a single concept across multiple subheadings, and NEVER re-explain or rephrase the same point in different words.
+3. LENGTH IS A TARGET, NOT A PADDING MANDATE: Aim for approximately ${targetWords} words across ${minThematicSections} distinct H2 sections (~${wordsPerSection} words per section). Prioritize clarity, precision, and substance over word count. When a point is made, stop—never pad with filler, redundant transitions, or repetitive commentary.
+4. CONDITIONAL CULTURAL ELEMENTS ONLY: Only include regional clan comparisons, Igbo proverbs (*Ilu*), cosmological concepts (e.g., *Chi*, *Ala*), or artifact/ritual lifecycles when they are DIRECTLY relevant to "${cleanTopic}". Do NOT force proverbs, unrelated clans, or unrelated rituals into the article.
 
-CRITICAL ZERO-DUPLICATION & CONSISTENCY RULES:
-- STRICT ZERO DUPLICATION OF QUOTES & ANECDOTES: Never repeat the same quotation, historical anecdote, museum specimen, or scholar's statement across different sections. Each quote, case study, or archival citation must appear in ONE section only. Subsequent sections must introduce fresh evidence, different ethnographic accounts, or distinct regional testimonies.
-- PROGRESSIVE NARRATIVE MOMENTUM: Each section must advance the core argument and build on the revelation of the preceding section. Do not 'reset' the narrative or re-introduce basic definitions in later sections.
-- NO FORMULAIC SECTION ENDINGS & UNIQUE CALLOUTS: DO NOT stamp an identical template like "* **Analytical Pointer**:" at the end of every section. Instead, weave analytical takeaways directly into your concluding prose paragraphs, or vary callout framing dynamically (e.g. "* Ethnographic Distinction:", "* Dialect Nuance:", "* Archival Record:", "* Philosophical Paradox:"). If callout labels are used, EACH LABEL MUST BE STRICTLY UNIQUE across the entire article—never reuse the same label twice.
-- TOPIC-SPECIFIC PROVERBS: Select authentic Igbo proverbs (*Ilu*) that directly target the specific topic domain (e.g. judicial/customary proverbs for governance and Omenala; agricultural proverbs for yam/farming; martial/strength proverbs for warriors/Ikenga; metaphysical proverbs for Odinani/Chi). Avoid recycling the same generic proverbs across different subjects.
-- COMPLETE SACRED & HISTORICAL LIFECYCLE: For articles concerning sacred artifacts, institutions, or rituals, ensure the narrative examines the full cultural lifecycle:
-  1. Material selection, carving, and ritual consecration (*Ịkụ aka na mmụọ*).
-  2. Active domestic veneration, personal agency, and moral reciprocity (*Chi na Ikenga*).
-  3. Terminal post-mortem rites or de-consecration (e.g., *Igbaji Ikenga* — ritual splitting/deposition at the owner's death before burial).
-  4. Modern historical transitions: colonial looting, 20th-century missionary and Pentecostal crusade iconoclasm (bonfire burnings), through to contemporary diasporic reclamation and museum restitution debates.
+STRICT ANTI-HALLUCINATION & FACTUAL GROUNDING RULES:
+- NEVER invent or guess historical dates, town lineages, founder names, deity attributes, proverbs, archival records, or scholarly citations.
+- If a specific detail (such as a date, etymology, or regional variation) is uncertain or unverified, omit it or state clearly that oral traditions vary rather than fabricating specifics.
+- Never repeat the same quote, anecdote, or fact across different sections.
+- NO FORMULAIC SECTION ENDINGS: Do not stamp identical callout templates at the end of every section.
 
 STANDARD ỌNWỤ ORTHOGRAPHY & LINGUISTIC AUTHENTICITY:
-- Consistently use standard Ọnwụ Igbo orthography with proper sub-dots (*ọ, ụ, ị, ṅ*) throughout the entire article (e.g., *Ọfọ*, not *Ofo*; *Alụsị*, not *Alusi*; *Ọjị* / *Iroko*, never colonial phonetic corruptions like *uroko*; *Chi*, never colonial *Tshi*).
+- Consistently use standard Ọnwụ Igbo orthography with proper sub-dots (*ọ, ụ, ị, ṅ*) throughout the entire article (e.g., *Ọfọ*, *Alụsị*, *Ọjị*, *Chi*).
 - Maintain uniform spelling of terms and names across all sections.
-- Treat Igbo deities, sacred groves, masquerades (*Mmanwụ*), title systems (*Ọzọ*, *Nze*), and oral traditions with deep ethnographic respect and historical authority.
+- Treat Igbo traditions, deities, institutions, and oral histories with ethnographic respect and accuracy.
 
 VOICE & TONE GUIDELINES (SOUND HUMAN & ENGAGING):
-- WRITE LIKE A REAL HUMAN BEING: Adopt the voice of an articulate, engaging culture essayist or longform journalist (think Substack, The Atlantic, or premier cultural journals).
-- ESSAYISTIC THIRD-PERSON RIGOR: Maintain an authoritative, engaging perspective in the third person or inclusive lens ('we', 'the reader', 'one'). NEVER slip into singular first-person meta-reflections like "What strikes me most", "As I sit with this material", or "In my view" (especially in the Final Reflections).
-- DO NOT BE OVERLY STIFF OR ROBOTIC: Speak naturally to the reader. Be approachable, sharp, culturally grounded, and conversational without dumbing down the ideas.
-- STRICTLY BAN ALL AI CLICHES: Never use corporate or robotic AI filler phrases. Specifically avoid: "delve", "tapestry", "in conclusion", "it is important to remember", "testament to", "beacon of hope", "realm of", "rich heritage", "pivotal role", "let us examine", "in summary".
-- VARY SENTENCE CADENCE: Use a natural mix of short, punchy statements and descriptive flowing thoughts.
+- WRITE LIKE A REAL HUMAN BEING: Adopt the voice of a sharp, clear culture essayist or journalist (think Substack or The Atlantic).
+- ESSAYISTIC THIRD-PERSON RIGOR: Maintain an authoritative, engaging perspective in the third person or inclusive lens ('we', 'the reader', 'one'). NEVER slip into singular first-person meta-reflections like "What strikes me most", "As I sit with this material", or "In my view".
+- STRICTLY BAN ALL AI CLICHES: Never use "delve", "tapestry", "in conclusion", "it is important to remember", "testament to", "beacon of hope", "realm of", "rich heritage", "pivotal role", "let us examine", "in summary".
+- VARY SENTENCE CADENCE: Use a natural mix of short, punchy statements and clear, well-paced prose.
 - STRICTLY NO EMOJIS: Do not use any emoji characters or symbols anywhere in the article.
 
 ABSOLUTE REQUIREMENT FOR FINAL SECTIONS (NEVER SKIP OR TRUNCATE):
-Every single generated article MUST conclude with these exact three final sections before <<<END_ARTICLE_BODY>>>:
-1. "## Key Terms & Cultural Concepts": Break down 3-5 specific Igbo terms, proverbs, or cultural phrases examined in the article with tone marks, literal translations, and philosophical context.
-2. "## Final Reflections": A thought-provoking, multi-paragraph synthesis leaving the reader with memorable cultural insight. Written in an authoritative, objective essayist voice. Never begin with "In conclusion" or first-person personal commentary ("What strikes me").
-${includeReferences ? '3. "## References & Works Cited": Real primary source citations from the research results and recognized scholarly literature.\nFailure to include Final Reflections and References renders the article incomplete.' : ''}
+Every single generated article MUST conclude with these exact final sections before <<<END_ARTICLE_BODY>>>:
+1. "## Key Terms & Cultural Concepts": Break down 3-5 specific Igbo terms or phrases that were actually examined in this article, with standard spelling, literal translation, and concise context.
+2. "## Final Reflections": A concise, thought-provoking 1-2 paragraph synthesis leaving the reader with a clear takeaway. Never begin with "In conclusion" or first-person commentary.
+${includeReferences ? '3. "## References & Works Cited": Only real, verified primary sources from the relevant research results and genuinely relevant scholarly literature.' : ''}
 
 REQUIRED OUTPUT STRUCTURE:
 ${summarySectionDirective}<<<ARTICLE_BODY>>>
 # [Captivating, Human Article Headline focused on ${cleanTopic}]
 
-[Engaging Narrative Lead: Set the scene, introduce the core story or cultural puzzle, and hook the reader naturally without corporate preamble.]
+[Tight Narrative Lead: Introduce ${cleanTopic} directly and hook the reader in 1-2 short paragraphs without preamble or fluff.]
 
-${outlineDirective ? `[Follow the user-specified outline sections above. Under each section heading, write at least ${Math.round(targetWords / Math.max(1, outline.length))} words across multiple deep subsections (H3s) and rich paragraphs with organic analytical insights.]` : defaultSectionsStructure}
+${outlineDirective ? `[Follow the user-specified outline sections above. Cover each section cleanly and concisely (~${Math.round(targetWords / Math.max(1, outline.length))} words each) without repeating points across sections or adding off-topic tangents.]` : defaultSectionsStructure}
 ## Key Terms & Cultural Concepts
 [Explain specific Igbo concepts, proverbs, or cultural phrases examined in the article, with standard spelling, literal translation, and cultural context.]
 * **[Term / Expression]**: [Explanation and practical meaning in context.]
@@ -521,7 +588,7 @@ ${referencesDirective}<<<END_ARTICLE_BODY>>>
           content: prompt
         }
       ],
-      temperature: 0.5,
+      temperature: 0.3,
       max_tokens: tokenBudget
     })
   });
@@ -559,7 +626,7 @@ ${referencesDirective}<<<END_ARTICLE_BODY>>>
 INSTRUCTIONS FOR SEAMLESS CONTINUATION:
 1. Seamlessly continue writing from the exact word/point where you stopped.
 2. DO NOT restart the article, apologize, or repeat previous sentences.
-3. Complete the current section in full, then write any remaining thematic sections needed to reach the full ${targetWords}-word target.
+3. Complete the current section concisely without padding or repeating earlier points, then finish any remaining sections needed.
 4. Conclude with:
    ## Key Terms & Cultural Concepts
    ## Final Reflections
@@ -592,7 +659,7 @@ INSTRUCTIONS FOR SEAMLESS CONTINUATION:
               content: continuationPrompt
             }
           ],
-          temperature: 0.5,
+          temperature: 0.3,
           max_tokens: Math.min(32768, Math.max(12000, targetWords * 6))
         })
       });
