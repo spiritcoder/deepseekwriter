@@ -22,7 +22,16 @@ const CJK_REGEX = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\
 const BLOCKED_SEARCH_DOMAINS = [
   'baidu.com', 'zhihu.com', 'bilibili.com', 'csdn.net', 'sina.com.cn',
   'sohu.com', '163.com', 'weibo.com', 'qq.com', 'jianshu.com',
-  'douban.com', 'xiaohongshu.com', 'toutiao.com', '360doc.com', 'sogou.com'
+  'douban.com', 'xiaohongshu.com', 'toutiao.com', '360doc.com', 'sogou.com',
+  // AI-generated wikis & low-trust scraper/content-farm domains
+  'grokipedia.com', 'everipedia.org', 'kiddle.co', 'wikibrief.org'
+];
+const AUTHORITATIVE_DOMAINS = [
+  'wikipedia.org', 'britannica.com', 'zenodo.org', 'cambridge.org', 'jstor.org',
+  'degruyterbrill.com', 'degruyter.com', 'researchgate.net', 'semanticscholar.org',
+  'tandfonline.com', 'springer.com', 'oup.com', 'brill.com', 'academia.edu',
+  'dailytrust.com', 'premiumtimesng.com', 'guardian.ng', 'vanguardngr.com',
+  'punchng.com', 'thisdaylive.com', 'thecable.ng'
 ];
 const SEARCH_STOPWORDS = new Set([
   'the', 'and', 'for', 'with', 'from', 'that', 'this', 'what', 'who', 'how',
@@ -85,6 +94,22 @@ function deduplicateSearchResults(results) {
     }
   }
   return Array.from(seen.values());
+}
+
+function getDomainAuthorityBonus(url) {
+  if (!url) return 0;
+  try {
+    const hostname = new URL(url).hostname.toLowerCase();
+    if (hostname.endsWith('.edu') || hostname.includes('.edu.') || hostname.includes('.ac.')) {
+      return 3;
+    }
+    if (AUTHORITATIVE_DOMAINS.some(d => hostname === d || hostname.endsWith('.' + d))) {
+      return 2;
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
 }
 
 function scoreSearchRelevance(item, keywords) {
@@ -160,11 +185,15 @@ export async function searchWeb(query, count = 5, apiKey = null) {
     })
     .map(item => ({
       ...item,
-      _relevance: scoreSearchRelevance(item, keywords)
+      _relevance: scoreSearchRelevance(item, keywords),
+      _authority: getDomainAuthorityBonus(item.url)
     }))
     .filter(item => keywords.length === 0 || item._relevance > 0)
-    .sort((a, b) => (b._relevance - a._relevance) || (b.rerank_score - a.rerank_score))
-    .map(({ _relevance, ...rest }) => rest);
+    .sort((a, b) =>
+      ((b._relevance + b._authority) - (a._relevance + a._authority)) ||
+      (b.rerank_score - a.rerank_score)
+    )
+    .map(({ _relevance, _authority, ...rest }) => rest);
 
   return deduplicateSearchResults(ranked).slice(0, desiredCount);
 }
@@ -898,7 +927,7 @@ ${sourcesBlock}
 
 EDITORIAL & FACT-CHECK CHECKLIST (FIX ALL THAT APPLY):
 1. MATH, GEOGRAPHY & LOGIC CONTRADICTIONS: Catch and resolve any conflicting numbers, distances vs. travel times (e.g., 62 km cannot be a 20-minute drive), bad ranking math (e.g., "second after X and Y" should be third or rephrased), or conflicting dates. Drop unreliable travel-blog figures rather than leaving contradictions.
-2. UNVERIFIED OR OVERSTATED CLAIMS: Soften or remove claims not backed by the sources (e.g., do not claim official UNESCO Tentative List status if sources only mention proposals/campaigns).
+2. UNVERIFIED OR OVERSTATED CLAIMS & LOCAL IDENTIFIERS: Soften or remove claims not backed by reliable sources (e.g., do not claim official UNESCO Tentative List status if sources only mention proposals/campaigns). Be extra strict with high-risk local identifiers—specific market days (Eke, Orie, Afọ, Nkwọ), LGA headquarters status, town aliases, and festival dates: verify they match well-established knowledge and authoritative sources, and never trust a single unverified blog or wiki for them.
 3. TYPOS, STUTTERS & OCR ARTIFACTS: Fix garbled phrases (e.g., repeated/broken words) and obvious OCR typos in Igbo terms (e.g., *untu-ama* -> *ụmụ-ama*).
 4. CITATION HYGIENE & CLICKABLE URLS:
    ${includeReferences ? '- Under "### Primary & Contemporary Sources", ensure every relevant source from the research list above is formatted as a clickable markdown link: `* **[Title](exact_url)** — brief context.` Never list the same URL or document twice (ignore `#fragment` hashes) and always use a clean document title, not a raw sentence fragment.\n   - Under "### External Historical & Academic References", fix any wrong/guessed author initials or publication years (if unsure, omit the uncertain initial/year or remove the unverified citation).' : '- Keep references omitted since references were not requested.'}
