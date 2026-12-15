@@ -793,6 +793,15 @@ INSTRUCTIONS FOR SEAMLESS CONTINUATION:
     apiKey: cleanKey
   });
 
+  // Safety net: Ensure Executive Summary is always present when requested
+  if (includeSummary && !summary.trim() && articleBody.trim()) {
+    summary = await generateFallbackSummary({
+      topic: cleanTopic,
+      articleBody,
+      apiKey: cleanKey
+    });
+  }
+
   return {
     rawContent,
     summary,
@@ -800,6 +809,55 @@ INSTRUCTIONS FOR SEAMLESS CONTINUATION:
     imagePrompts,
     reasoningContent
   };
+}
+
+/**
+ * Fallback summary generator when the model omits <<<EXECUTIVE_SUMMARY>>> tags
+ */
+async function generateFallbackSummary({ topic, articleBody, apiKey }) {
+  try {
+    console.log(`[DeepSeekWriter] Executive summary missing from raw output; generating fallback summary for "${topic}"...`);
+    const endpoint = `${DEEPSEEK_BASE_URL}/chat/completions`;
+    const response = await fetchWithRetry(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        messages: [
+          {
+            role: 'system',
+            content: 'You write ultra-concise 75-100 word executive summaries for igboatlas.com articles. Return ONLY the plain text summary in the exact requested format, with no tags or markdown wrappers.'
+          },
+          {
+            role: 'user',
+            content: `Summarize this article on "${topic}" in STRICTLY 75 to 100 words using this exact format:
+
+Core Premise: [1-2 concise sentences capturing the overarching argument. Max 35 words.]
+
+Key Strategic Takeaways:
+- [Takeaway 1: Short, direct historical or cultural takeaway]
+- [Takeaway 2: Short analytical nuance]
+- [Takeaway 3: Practical insight or contemporary relevance]
+
+ARTICLE:
+${articleBody.substring(0, 5000)}`
+          }
+        ],
+        temperature: 0.2,
+        max_tokens: 300
+      })
+    });
+
+    if (!response.ok) return '';
+    const data = await response.json();
+    return (data.choices?.[0]?.message?.content || '').trim();
+  } catch (err) {
+    console.warn('[DeepSeekWriter] Fallback summary error:', err.message);
+    return '';
+  }
 }
 
 /**
@@ -905,13 +963,11 @@ export function extractDraftSections(rawOutput) {
   let articleBody = raw;
   let imagePrompts = [];
 
-  // 1. Extract Executive Summary
-  if (raw.includes('<<<EXECUTIVE_SUMMARY>>>')) {
-    const reSummary = /<<<EXECUTIVE_SUMMARY>>>([\s\S]*?)<<<END_EXECUTIVE_SUMMARY>>>/;
-    const m = raw.match(reSummary);
-    if (m && m[1]) {
-      summary = m[1].trim();
-    }
+  // 1. Extract Executive Summary (resilient if closing tag is omitted before <<<ARTICLE_BODY>>>)
+  const reSummary = /<<<EXECUTIVE_SUMMARY>>>([\s\S]*?)(?:<<<END_EXECUTIVE_SUMMARY>>>|<<<ARTICLE_BODY>>>)/i;
+  const mSummary = raw.match(reSummary);
+  if (mSummary && mSummary[1]) {
+    summary = mSummary[1].trim();
   }
 
   // 2. Extract Article Body
