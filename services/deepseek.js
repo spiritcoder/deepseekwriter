@@ -53,6 +53,40 @@ function extractSearchKeywords(query) {
     .filter(w => w.length >= 3 && !SEARCH_STOPWORDS.has(w));
 }
 
+function normalizeUrlForDedup(url) {
+  if (!url) return '';
+  try {
+    const parsed = new URL(url);
+    parsed.hash = '';
+    return parsed.toString().replace(/\/+$/, '').toLowerCase();
+  } catch {
+    return url.split('#')[0].replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+function stripNumericHash(url) {
+  return (url || '').replace(/#\d+$/, '');
+}
+
+function deduplicateSearchResults(results) {
+  const seen = new Map();
+  for (const item of results) {
+    const key = normalizeUrlForDedup(item.url);
+    if (!key) continue;
+    const cleanedItem = { ...item, url: stripNumericHash(item.url) };
+    if (!seen.has(key)) {
+      seen.set(key, cleanedItem);
+    } else {
+      // Merge extra snippet context from duplicate chunk without duplicating the source
+      const existing = seen.get(key);
+      if (cleanedItem.snippet && !existing.snippet.includes(cleanedItem.snippet.substring(0, 40))) {
+        existing.snippet = `${existing.snippet} ${cleanedItem.snippet}`.trim().substring(0, 900);
+      }
+    }
+  }
+  return Array.from(seen.values());
+}
+
 function scoreSearchRelevance(item, keywords) {
   if (!keywords.length) return 1;
   const haystack = `${item.title} ${item.snippet} ${item.summary} ${item.url}`.toLowerCase();
@@ -111,7 +145,7 @@ export async function searchWeb(query, count = 5, apiKey = null) {
   const rawResults = data.results || [];
   const keywords = extractSearchKeywords(cleanQuery);
 
-  const filtered = rawResults
+  const ranked = rawResults
     .map(item => ({
       title: item.title || 'Untitled Source',
       url: item.url || '',
@@ -130,10 +164,9 @@ export async function searchWeb(query, count = 5, apiKey = null) {
     }))
     .filter(item => keywords.length === 0 || item._relevance > 0)
     .sort((a, b) => (b._relevance - a._relevance) || (b.rerank_score - a.rerank_score))
-    .slice(0, desiredCount)
     .map(({ _relevance, ...rest }) => rest);
 
-  return filtered;
+  return deduplicateSearchResults(ranked).slice(0, desiredCount);
 }
 
 /**
@@ -441,18 +474,29 @@ export async function generateArticleDraft({
     }
   }
 
+  // Deduplicate incoming search results by canonical URL (ignores #1/#2 PDF chunk hashes)
+  const uniqueSearchResults = Array.isArray(searchResults) ? deduplicateSearchResults(searchResults) : [];
+
   // Format research citations into prompt context
   let researchContext = '';
-  if (Array.isArray(searchResults) && searchResults.length > 0) {
+  if (uniqueSearchResults.length > 0) {
     researchContext = `LIVE WEB RESEARCH CITATIONS & HISTORICAL CONTEXT:\n`;
-    searchResults.forEach((r, idx) => {
+    uniqueSearchResults.forEach((r, idx) => {
       researchContext += `[${idx + 1}] Title: ${r.title}\n`;
       researchContext += `    URL: ${r.url}\n`;
       if (r.snippet) researchContext += `    Snippet: ${r.snippet}\n`;
       if (r.summary && r.summary !== r.snippet) researchContext += `    Summary: ${r.summary}\n`;
       researchContext += '\n';
     });
-    researchContext += `INSTRUCTION ON RESEARCH CITATIONS:\n- Only use findings from the sources above that directly relate to "${cleanTopic}".\n- IGNORE any source or snippet that is off-topic, unrelated, or about a different subject—never force an unrelated source into the article.\n- Do not extrapolate or invent facts, dates, lineages, or quotes beyond what is supported by the sources or established knowledge.\n\n---\n`;
+    researchContext += `INSTRUCTION ON RESEARCH CITATIONS:
+- Only use findings from the sources above that directly relate to "${cleanTopic}".
+- IGNORE any source or snippet that is off-topic, unrelated, or about a different subject—never force an unrelated source into the article.
+- SOURCE HIERARCHY: Prioritize academic papers, university repositories, archaeological summaries, and encyclopedic sources over travel blogs or generic aggregators.
+- RECONCILE CONTRADICTIONS: Cross-check distances, travel times, dates, and rankings across sources. Never print contradictory numbers side-by-side (e.g., 62 km vs. a 20-minute drive, or "second after X and Y"). If figures conflict or look shaky, drop the unreliable number and use a safe geographic or historical anchor.
+- SYNTHESIZE NATURALLY: Weave verified facts smoothly into essay prose. Avoid repetitive literature-review framing like "One linguistic survey locates...", "One reference summary dates...", or "The study that documented...".
+- Do not extrapolate or invent facts, dates, lineages, or quotes beyond what is supported by the sources or established knowledge.
+
+---\n`;
   }
 
   // Executive summary block directive
@@ -480,11 +524,11 @@ Key Strategic Takeaways:
     referencesDirective = `## References & Works Cited
 
 ### Primary & Contemporary Sources
-* [List only genuinely relevant links from the research results provided above with title and brief context. Omit any unrelated search results.]
+* **[Exact Source Title](exact_url_from_research)** — Brief 1-sentence context. (List ONLY genuinely relevant sources from the research results above, always using clickable markdown links with their exact URLs. Omit any unrelated search results.)
 
 ### External Historical & Academic References
-* **[Author / Scholar]** ([Year if certain]). *[Exact Title of Work]*.
-  - *Contextual Relevance:* [Only cite real, well-established scholarly works you are certain exist and that directly relate to ${cleanTopic}. NEVER invent book titles, publication years, quotes, or archival records.]
+* **[Author Full Name or Surname]** ([Year — ONLY if 100% certain]). *[Exact Title of Work]*.
+  - *Contextual Relevance:* [Only cite real, well-established scholarly works you are certain exist and that directly relate to ${cleanTopic}. NEVER guess author initials, publication years, book titles, quotes, or archival records—if unsure of an initial or year, omit it or omit the citation.]
 `;
   }
 
@@ -506,24 +550,27 @@ Key Strategic Takeaways:
 TOPIC: ${cleanTopic}
 ${region ? `TARGET REGION / DIALECT: ${region}\n` : ''}${customAngle ? `EDITORIAL DIRECTIVE & ANGLE: ${customAngle}\n` : ''}---
 ${researchContext}${outlineDirective}STRICT SCOPE, CONCISENESS & ANTI-BLAB RULES (HIGHEST PRIORITY):
-1. STAY STRICTLY ON TOPIC: Every heading, paragraph, and example MUST directly serve "${cleanTopic}"${region ? ` (within ${region})` : ''}. Do NOT drag in unrelated Igbo concepts, deities, rituals, clans, or historical eras just to sound comprehensive or fill space.
+1. STAY STRICTLY ON TOPIC & SINGLE-SUBJECT DISAMBIGUATION: Every heading, paragraph, and example MUST directly serve "${cleanTopic}"${region ? ` (within ${region})` : ''} as ONE primary subject. Do NOT drag in unrelated Igbo concepts, deities, rituals, clans, or historical eras—and NEVER add sections about unrelated homonyms (such as a musical instrument, plant, or other object that merely shares the same name/spelling), even if a search result mentions it. Ignore any search source that is about a different homonym.
 2. ONE CONCEPT PER SECTION — DO NOT DWELL OR BLAB: Give each sub-topic its own dedicated H2 section, explain it clearly and concisely, and move on. NEVER stretch a single concept across multiple subheadings, and NEVER re-explain or rephrase the same point in different words.
 3. LENGTH IS A TARGET, NOT A PADDING MANDATE: Aim for approximately ${targetWords} words across ${minThematicSections} distinct H2 sections (~${wordsPerSection} words per section). Prioritize clarity, precision, and substance over word count. When a point is made, stop—never pad with filler, redundant transitions, or repetitive commentary.
 4. CONDITIONAL CULTURAL ELEMENTS ONLY: Only include regional clan comparisons, Igbo proverbs (*Ilu*), cosmological concepts (e.g., *Chi*, *Ala*), or artifact/ritual lifecycles when they are DIRECTLY relevant to "${cleanTopic}". Do NOT force proverbs, unrelated clans, or unrelated rituals into the article.
 
 STRICT ANTI-HALLUCINATION & FACTUAL GROUNDING RULES:
-- NEVER invent or guess historical dates, town lineages, founder names, deity attributes, proverbs, archival records, or scholarly citations.
+- NEVER invent or guess historical dates, town lineages, founder names, deity attributes, proverbs, archival records, author initials, or scholarly citations.
+- SANITY-CHECK NUMBERS & CLAIMS: Verify distances against travel times, check ranking math (e.g., after two towns = third, not second), and never overstate unconfirmed designations (such as official UNESCO Tentative List status unless explicitly confirmed by an official source).
 - If a specific detail (such as a date, etymology, or regional variation) is uncertain or unverified, omit it or state clearly that oral traditions vary rather than fabricating specifics.
-- Never repeat the same quote, anecdote, or fact across different sections.
+- Never repeat the same quote, anecdote, list of functions, or exact statistic across different sections or in Final Reflections.
 - NO FORMULAIC SECTION ENDINGS: Do not stamp identical callout templates at the end of every section.
 
 STANDARD ỌNWỤ ORTHOGRAPHY & LINGUISTIC AUTHENTICITY:
 - Consistently use standard Ọnwụ Igbo orthography with proper sub-dots (*ọ, ụ, ị, ṅ*) throughout the entire article (e.g., *Ọfọ*, *Alụsị*, *Ọjị*, *Chi*).
+- OCR SANITY: Do not blindly copy obvious OCR typos from source PDFs into Igbo terms (e.g., *untu-ama* instead of *ụmụ-ama*); correct obvious OCR errors or omit garbled terms.
 - Maintain uniform spelling of terms and names across all sections.
 - Treat Igbo traditions, deities, institutions, and oral histories with ethnographic respect and accuracy.
 
 VOICE & TONE GUIDELINES (SOUND HUMAN & ENGAGING):
 - WRITE LIKE A REAL HUMAN BEING: Adopt the voice of a sharp, clear culture essayist or journalist (think Substack or The Atlantic).
+- NATURAL RESEARCH SYNTHESIS: Integrate facts cleanly into narrative prose rather than repeatedly narrating sources ("one study says", "one travel guide notes", "a reference summary states").
 - ESSAYISTIC THIRD-PERSON RIGOR: Maintain an authoritative, engaging perspective in the third person or inclusive lens ('we', 'the reader', 'one'). NEVER slip into singular first-person meta-reflections like "What strikes me most", "As I sit with this material", or "In my view".
 - STRICTLY BAN ALL AI CLICHES: Never use "delve", "tapestry", "in conclusion", "it is important to remember", "testament to", "beacon of hope", "realm of", "rich heritage", "pivotal role", "let us examine", "in summary".
 - VARY SENTENCE CADENCE: Use a natural mix of short, punchy statements and clear, well-paced prose.
@@ -532,8 +579,8 @@ VOICE & TONE GUIDELINES (SOUND HUMAN & ENGAGING):
 ABSOLUTE REQUIREMENT FOR FINAL SECTIONS (NEVER SKIP OR TRUNCATE):
 Every single generated article MUST conclude with these exact final sections before <<<END_ARTICLE_BODY>>>:
 1. "## Key Terms & Cultural Concepts": Break down 3-5 specific Igbo terms or phrases that were actually examined in this article, with standard spelling, literal translation, and concise context.
-2. "## Final Reflections": A concise, thought-provoking 1-2 paragraph synthesis leaving the reader with a clear takeaway. Never begin with "In conclusion" or first-person commentary.
-${includeReferences ? '3. "## References & Works Cited": Only real, verified primary sources from the relevant research results and genuinely relevant scholarly literature.' : ''}
+2. "## Final Reflections": A concise, thought-provoking 1-2 paragraph synthesis leaving the reader with a clear takeaway. Synthesize meaning—DO NOT recap exact statistics, measurements, or lists already stated in earlier sections. Never begin with "In conclusion" or first-person commentary.
+${includeReferences ? '3. "## References & Works Cited": Only real, verified primary sources formatted as clickable markdown links `[Title](URL)` and genuinely relevant scholarly literature.' : ''}
 
 REQUIRED OUTPUT STRUCTURE:
 ${summarySectionDirective}<<<ARTICLE_BODY>>>
@@ -720,8 +767,8 @@ INSTRUCTIONS FOR SEAMLESS CONTINUATION:
   if (includeReferences && !articleBody.includes('## References & Works Cited')) {
     articleBody = ensureTrailingPeriod(articleBody);
     let refsBlock = '\n\n## References & Works Cited\n\n### Primary & Contemporary Sources\n';
-    if (Array.isArray(searchResults) && searchResults.length > 0) {
-      searchResults.forEach((r, i) => {
+    if (uniqueSearchResults.length > 0) {
+      uniqueSearchResults.forEach((r, i) => {
         const cleanSnippet = (r.snippet || r.summary || '').replace(/[\r\n]+/g, ' ').substring(0, 110);
         refsBlock += `* [${i + 1}] **[${r.title}](${r.url})**\n  - *Context:* ${cleanSnippet}...\n`;
       });
@@ -736,6 +783,16 @@ INSTRUCTIONS FOR SEAMLESS CONTINUATION:
     articleBody += refsBlock;
   }
 
+  // Layer 2: Automatic Fact-Check & Copy-Edit pass (low temperature, safe fallback)
+  articleBody = await factCheckAndPolishDraft({
+    articleBody,
+    topic: cleanTopic,
+    region,
+    searchResults: uniqueSearchResults,
+    includeReferences,
+    apiKey: cleanKey
+  });
+
   return {
     rawContent,
     summary,
@@ -743,6 +800,96 @@ INSTRUCTIONS FOR SEAMLESS CONTINUATION:
     imagePrompts,
     reasoningContent
   };
+}
+
+/**
+ * Second-pass fact-check and copy-edit polish at low temperature (0.1).
+ * Fixes internal contradictions, unverified claims, typos, repetition, and missing URLs.
+ * Falls back cleanly to the original draft on any error or unexpected truncation.
+ */
+async function factCheckAndPolishDraft({
+  articleBody,
+  topic,
+  region = '',
+  searchResults = [],
+  includeReferences = true,
+  apiKey
+}) {
+  if (!articleBody || articleBody.trim().length < 200) {
+    return articleBody;
+  }
+
+  let sourcesBlock = '';
+  if (Array.isArray(searchResults) && searchResults.length > 0) {
+    sourcesBlock = 'VERIFIED RESEARCH SOURCES PROVIDED TO THE WRITER:\n';
+    searchResults.forEach((r, idx) => {
+      sourcesBlock += `[${idx + 1}] Title: ${r.title}\n    URL: ${r.url}\n`;
+      if (r.snippet) sourcesBlock += `    Snippet: ${r.snippet}\n`;
+    });
+  } else {
+    sourcesBlock = 'No live web research sources were provided.';
+  }
+
+  const systemPrompt = `You are a meticulous senior fact-checker and copy editor for igboatlas.com.
+Your job is to perform a surgical fact-check and copy-edit pass on a finished markdown article draft.
+Return ONLY the corrected full markdown article—no preamble, no notes, no explanations, and no markdown code fences around the output.`;
+
+  const userPrompt = `TOPIC: ${topic}${region ? `\nREGION: ${region}` : ''}
+
+${sourcesBlock}
+
+EDITORIAL & FACT-CHECK CHECKLIST (FIX ALL THAT APPLY):
+1. MATH, GEOGRAPHY & LOGIC CONTRADICTIONS: Catch and resolve any conflicting numbers, distances vs. travel times (e.g., 62 km cannot be a 20-minute drive), bad ranking math (e.g., "second after X and Y" should be third or rephrased), or conflicting dates. Drop unreliable travel-blog figures rather than leaving contradictions.
+2. UNVERIFIED OR OVERSTATED CLAIMS: Soften or remove claims not backed by the sources (e.g., do not claim official UNESCO Tentative List status if sources only mention proposals/campaigns).
+3. TYPOS, STUTTERS & OCR ARTIFACTS: Fix garbled phrases (e.g., repeated/broken words) and obvious OCR typos in Igbo terms (e.g., *untu-ama* -> *ụmụ-ama*).
+4. CITATION HYGIENE & CLICKABLE URLS:
+   ${includeReferences ? '- Under "### Primary & Contemporary Sources", ensure every relevant source from the research list above is formatted as a clickable markdown link: `* **[Title](exact_url)** — brief context.` Never list the same URL or document twice (ignore `#fragment` hashes) and always use a clean document title, not a raw sentence fragment.\n   - Under "### External Historical & Academic References", fix any wrong/guessed author initials or publication years (if unsure, omit the uncertain initial/year or remove the unverified citation).' : '- Keep references omitted since references were not requested.'}
+5. TRIM REPETITION, HOMONYM TANGENTS & "LITERATURE-REVIEW" PHRASING: Remove any section or paragraph about an unrelated homonym (e.g., a musical instrument or object that merely shares the same name as a town/place) and remove its reference. Remove recapped exact statistics or re-listed functions in later sections and "## Final Reflections". Smooth out clunky snippet-narration like "One linguistic survey locates..." or "One reference summary dates..." into natural essay prose.
+6. PRESERVE STRUCTURE & LENGTH: Keep all H1/H2 headings, "## Key Terms & Cultural Concepts", "## Final Reflections"${includeReferences ? ', and "## References & Works Cited"' : ''} intact. Do NOT shorten the article substantially or rewrite it from scratch—only fix issues.
+
+DRAFT TO FACT-CHECK AND POLISH:
+${articleBody}`;
+
+  try {
+    console.log(`[DeepSeekWriter] Running fact-check & copy-edit pass for "${topic}"...`);
+    const endpoint = `${DEEPSEEK_BASE_URL}/chat/completions`;
+    const response = await fetchWithRetry(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ],
+        temperature: 0.1,
+        max_tokens: Math.min(16384, Math.max(4096, Math.ceil(articleBody.length / 2)))
+      })
+    });
+
+    if (!response.ok) {
+      console.warn(`[DeepSeekWriter] Fact-check pass HTTP ${response.status}; keeping original draft.`);
+      return articleBody;
+    }
+
+    const data = await response.json();
+    const polished = (data.choices?.[0]?.message?.content || '').trim();
+
+    // Safety check: ensure polished draft is complete and not accidentally truncated
+    if (!polished || polished.length < articleBody.length * 0.7) {
+      console.warn('[DeepSeekWriter] Fact-check pass returned unexpectedly short output; keeping original draft.');
+      return articleBody;
+    }
+
+    console.log(`[DeepSeekWriter] Fact-check pass complete (${polished.length} chars).`);
+    return polished;
+  } catch (err) {
+    console.warn('[DeepSeekWriter] Fact-check pass error (keeping original draft):', err.message);
+    return articleBody;
+  }
 }
 
 /**
